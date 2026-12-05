@@ -1,25 +1,25 @@
-**English** | [中文](README.zh.md)
+# libpkgcompat
 
-# apt-compat
+A reusable C library that maps generic package-management operations onto the host's native package manager.
 
-A static binary that maps the **apt command line** onto the host's native package manager.
+`libpkgcompat` provides a unified API for interacting with package managers across different Unix-like operating systems, without requiring applications to implement backend-specific commands themselves.
 
-It lets you keep using `apt install / apt search / apt update ...` on non-Debian distributions.
-
-- **Pure mapping layer** — mappable commands and arguments are translated into the backend's form; anything unmappable is **passed through unchanged**.
-- **No privilege escalation** — it never adds `sudo`; when root is needed, run `sudo apt ...` yourself.
-- **Single static binary** — `ldd` reports `not a dynamic executable`; no runtime dependencies.
+- **Backend abstraction** — applications use one API regardless of the underlying package manager.
+- **Multiple backend detection** — detects all available supported package managers instead of assuming only one exists.
+- **Direct execution** — invokes native package-manager executables directly, without relying on PackageKit, D-Bus, or shell command strings.
+- **No privilege escalation** — never invokes `sudo` or attempts to elevate privileges automatically.
+- **Reusable library** — provides shared and static libraries for integration into other applications.
 
 ---
 
 ## Supported Systems & Package Managers
 
-Detection follows the table order; the first one found wins.
+The library can detect the following package managers:
 
-| System | Package manager | Probe |
+| System | Package manager | Executable |
 |---|---|---|
 | Fedora, RHEL 8+, CentOS Stream, Rocky, AlmaLinux, Amazon Linux, Oracle Linux | dnf | `dnf` |
-| older RHEL/CentOS 7 | yum | `yum` |
+| Older RHEL/CentOS 7 | yum | `yum` |
 | Arch, Manjaro, EndeavourOS, Garuda, MSYS2 | pacman | `pacman` |
 | openSUSE Leap / Tumbleweed, SLES | zypper | `zypper` |
 | Gentoo, Funtoo | emerge (Portage) | `emerge` |
@@ -27,7 +27,7 @@ Detection follows the table order; the first one found wins.
 | Void Linux | xbps | `xbps-install` |
 | OpenWrt | opkg | `opkg` |
 | Solus | eopkg | `eopkg` |
-| Mageia, OpenMandriva | urpm (`urpmi`/`urpme`/`urpmq`) | `urpmi` |
+| Mageia, OpenMandriva | urpm | `urpmi` |
 | Slackware | slackpkg | `slackpkg` |
 | NixOS | nix-env | `nix-env` |
 | CRUX | prt-get | `prt-get` |
@@ -36,134 +36,223 @@ Detection follows the table order; the first one found wins.
 | Haiku | pkgman | `pkgman` |
 | NuTyX | cards | `cards` |
 
-> Note: if several supported backends exist (e.g. both dnf and yum), the one earlier in the table is chosen.
+Detection checks executable availability through `PATH`. Multiple backends can be detected on the same system, which is particularly useful on distributions such as Bedrock Linux.
 
 ---
 
-## Command Mapping
+## Supported Operations
 
-### Installation, Removal & Query
+The library provides a common interface for the following operations:
 
-| Backend | install | remove | purge | search | show |
-|---|---|---|---|---|---|
-| dnf | `dnf install` | `dnf remove` | `dnf remove` | `dnf search` | `dnf info` |
-| yum | `yum install` | `yum remove` | `yum remove` | `yum search` | `yum info` |
-| pacman | `pacman -S` | `pacman -R` | `pacman -Rn` | `pacman -Ss` | `pacman -Si` |
-| zypper | `zypper install` | `zypper remove` | `zypper remove` | `zypper search` | `zypper info` |
-| emerge | `emerge` | `emerge --unmerge` | `emerge --unmerge` | `emerge --search` | `emerge -pv` |
-| apk | `apk add` | `apk del` | `apk del` | `apk search` | `apk info` |
-| xbps | `xbps-install` | `xbps-remove` | `xbps-remove` | `xbps-query -Rs` | `xbps-query -RS` |
-| opkg | `opkg install` | `opkg remove` | `opkg remove` | `opkg find` | `opkg info` |
-| eopkg | `eopkg install` | `eopkg remove` | `eopkg remove` | `eopkg search` | `eopkg info` |
-| urpm | `urpmi` | `urpme` | `urpme` | `urpmq -y` | `urpmq -i` |
-| slackpkg | `slackpkg install` | `slackpkg remove` | `slackpkg remove` | `slackpkg search` | `slackpkg info` |
-| nix-env | `nix-env -i` | `nix-env -e` | `nix-env -e` | `nix-env -qaP` | `nix-env -qa --description` |
-| prt-get | `prt-get install` | `prt-get remove` | `prt-get remove` | `prt-get search` | `prt-get info` |
-| guix | `guix install` | `guix remove` | `guix remove` | `guix search` | `guix show` |
-| pkg | `pkg install` | `pkg remove` | `pkg remove` | `pkg search` | `pkg info` |
-| pkgman | `pkgman install` | `pkgman uninstall` | `pkgman uninstall` | `pkgman search` | — |
-| cards | `cards install` | `cards remove` | `cards remove` | `cards search` | `cards info` |
+### Package management
 
-### Update Index, Upgrade & List
+- `update`
+- `upgrade`
+- `upgrade_pkg`
+- `full_upgrade`
+- `autoremove`
+- `install`
+- `reinstall`
+- `remove`
+- `purge`
 
-| Backend | update | upgrade | full-upgrade | list --installed |
-|---|---|---|---|---|
-| dnf | `dnf -q makecache` | `dnf upgrade` | `dnf distro-sync` | `dnf -q list installed` |
-| yum | `yum -q makecache` | `yum update` | `yum update` | `yum -q list installed` |
-| pacman | `pacman -Sy` | `pacman -Su` | `pacman -Syu` | `pacman -Q` |
-| zypper | `zypper --quiet refresh` | `zypper update` | `zypper dup` | `zypper --quiet pa -i` |
-| emerge | `emerge --sync` | `emerge -u @world` | `emerge -uDN @world` | scan `/var/db/pkg` |
-| apk | `apk update` | `apk upgrade` | `apk upgrade` | `apk list --installed` |
-| xbps | `xbps-install -S` | `xbps-install -u` | `xbps-install -Su` | `xbps-query -l` |
-| opkg | `opkg update` | `opkg upgrade` | `opkg upgrade` | `opkg list-installed` |
-| eopkg | `eopkg update-repo` | `eopkg upgrade` | `eopkg upgrade` | `eopkg list-installed` |
-| urpm | `urpmi.update -a` | `urpmi --auto-update` | `urpmi --auto-update` | `rpm -q --all` |
-| slackpkg | `slackpkg update` | `slackpkg upgrade-all` | `slackpkg upgrade-all` | scan `/var/log/packages` |
-| nix-env | `nix-channel --update` | `nix-env -u` | `nix-env -u` | `nix-env -q --installed` |
-| prt-get | `ports -u` | `prt-get sysup` | `prt-get sysup` | `prt-get listinst` |
-| guix | `guix refresh` | `guix upgrade` | `guix upgrade` | `guix package -I` |
-| pkg | `pkg update` | `pkg upgrade` | `pkg upgrade` | `pkg info -a` |
-| pkgman | `pkgman refresh` | `pkgman update` | `pkgman update` | `pkgman search -i -a` |
-| cards | `cards sync` | `cards upgrade` | `cards upgrade` | `cards list` |
+### Package information
 
-> The full per-operation mapping (including reinstall / download / clean / list --upgradable) lives in the `g_backends[]` table in `apt-backends.c`.
+- `search`
+- `show`
+- `list_all`
+- `list_installed`
+- `list_upgradable`
+
+### Package cache
+
+- `download`
+- `clean`
+- `autoclean`
+
+### Execution options
+
+- Non-interactive mode
+- Simulation / dry-run mode
+
+Backend-specific support varies. Unsupported operations are reported rather than being translated into fabricated commands.
 
 ---
 
-## Option Mapping
+## API Overview
 
-| apt option | Meaning | How it maps |
-|---|---|---|
-| `-y`, `--yes`, `--assume-yes` | answer yes to all | append the backend's non-interactive flag (e.g. `-y`, `--noconfirm`, `--non-interactive`) |
-| `-s`, `--simulate`, `--dry-run`, `--just-print` | simulate | append the backend's simulate flag (e.g. `--assumeno`, `--print`, `--dry-run`) |
-| `-d`, `--download-only` | download only | use the backend download subcommand (e.g. `dnf download`, `pacman -Sw`, `xbps-install -D`) |
-| `--purge` / `purge` | remove config too | use the purge template (e.g. `pacman -Rn`), else fall back to remove |
-| `--reinstall` / `reinstall` | reinstall | use the reinstall template, else fall back to install |
-| `--only-upgrade` | upgrade only if installed | use the backend's per-package upgrade (e.g. `dnf upgrade <pkg>`) |
-| `--installed` | list installed only | `list` uses list_installed |
-| `--upgradable` | list upgradable only | `list` uses list_upgradable |
-| `-o KEY=VALUE` | config option | consumed (next arg skipped) |
-| `-q`, `--quiet`, `--no-install-recommends` | — | apt-specific, ignored |
-| any other unknown option | — | **passed through** to the backend |
-| args after `--` | — | **passed through** to the backend, appended at the end |
+The public API is exposed through:
 
-Example:
+```c
+#include <pkgcompat.h>
+```
+
+### Backend detection
+
+`pkgcompat_detect()` enumerates the available supported package managers.
+
+```c
+PkgcompatBackend *backends = NULL;
+
+int count = pkgcompat_detect(&backends);
+
+if (count < 0) {
+    /* Handle detection error */
+}
+
+/* Inspect available backends */
+
+pkgcompat_free(backends, count);
+```
+
+### Creating a context
+
+A `Pkgcompat` context represents an instance configured for a selected backend.
+
+```c
+Pkgcompat *ctx = pkgcompat_create("pacman");
+
+if (!ctx) {
+    /* Handle unavailable backend */
+}
+```
+
+### Configuring options
+
+Options can be configured through `pkgcompat_set_options()`.
+
+```c
+PkgcompatOptions options = {
+    .noninteractive = 1,
+    .simulate = 0
+};
+
+pkgcompat_set_options(ctx, &options);
+```
+
+### Executing operations
+
+Operations are exposed as library functions and use the selected backend's native command mapping.
+
+```c
+pkgcompat_update(ctx);
+pkgcompat_install(ctx, packages, count);
+pkgcompat_upgrade(ctx);
+pkgcompat_remove(ctx, packages, count);
+```
+
+The exact signatures and available fields are defined in `include/pkgcompat.h`.
+
+### Cleanup
+
+```c
+pkgcompat_destroy(ctx);
+```
+
+---
+
+## Version Pinning
+
+Package version syntax differs between package managers.
+
+| Backend | Version format |
+|---|---|
+| dnf / yum / xbps | `name-version` |
+| zypper / apk | `name=version` |
+| emerge | `=name-version` |
+| Other backends | No equivalent supported format |
+
+Where a backend does not support version pinning, the library strips the requested version and reports a warning rather than generating an invalid command.
+
+---
+
+## Special Backend Behaviour
+
+Some operations require backend-specific handling:
+
+- **pacman:** autoremove is reproduced by identifying orphaned dependencies and removing them.
+- **emerge:** installed packages are enumerated by scanning `/var/db/pkg`.
+- **slackpkg:** installed packages are enumerated by scanning `/var/log/packages`.
+- **apk:** does not provide an autoremove equivalent.
+
+---
+
+## Building
+
+The project uses Make.
 
 ```sh
-apt install vim -- --proxy=localhost:1234   # -> apk add vim --proxy=localhost:1234
-apt install -y vim=9.0.1                    # -> apk add vim=9.0.1  (see Version pinning)
+make
+```
+
+The build produces:
+
+- `libpkgcompat.so` — shared library.
+- `libpkgcompat.a` — static library.
+
+Clean build artifacts:
+
+```sh
+make clean
 ```
 
 ---
 
 ## Cloud Build (GitHub Actions)
 
-The repo ships a workflow `.github/workflows/build.yml`; after forking, anyone can cloud-compile the static binaries on GitHub in one click, with no local toolchain.
+The repository includes a GitHub Actions workflow at `.github/workflows/build.yml`.
 
-- Triggers: push to `master`/`main`, a pull request, or a manual `Run workflow` from the Actions page.
-- Artifacts: for each architecture (`x86_64`, `aarch64`) it produces `apt-<arch>-musl` and `apt-<arch>-glibc`.
-- Releases: at the end of the workflow the binaries are published to Releases. Pushing to the main branch updates a rolling `latest` pre-release (always carrying the newest binaries); pushing a tag like `v1.0.0` creates a proper Release.
-- Verify: the workflow runs `file` + `ldd` to confirm static linking and prints `--version`.
+The workflow builds the library for:
+
+| Architecture | libc |
+|---|---|
+| x86_64 | glibc |
+| x86_64 | musl |
+| aarch64 | glibc |
+| aarch64 | musl |
+
+Each build produces both shared (`.so`) and static (`.a`) libraries.
+
+### Workflow triggers
+
+- Pushes to `master` or `main`.
+- Pull requests.
+- Manual execution through the GitHub Actions interface.
+- Version tags matching `v*` trigger a GitHub Release.
+
+Build artifacts are uploaded separately for each architecture and libc combination. Version tags publish the resulting libraries as release assets.
 
 ---
 
-## Notes
+## Design Principles
 
-1. **No privilege escalation.**
-   The program never calls `sudo`. After installing it as `/usr/bin/apt`, prefix privileged ops with `sudo apt ...`; running as a normal user without sudo lets the backend report the permission error, exactly as running the backend directly would.
+1. **No privilege escalation.**  
+   The library never invokes `sudo`. Applications decide how privileged operations are handled.
 
-2. **Version pinning (`pkg=version`).**
-   dnf/yum/xbps use `name-version`; zypper/apk use `name=version`; emerge uses `=name-version`. The remaining backends (pacman/slackpkg/urpm/nix-env/prt-get/guix/pkg/pkgman/cards/opkg/eopkg) have no equivalent form: the version is stripped, a `W:` warning is printed, and the latest version is installed.
+2. **No shell command construction.**  
+   Native package managers are executed directly using argument vectors.
 
-3. **Unsupported operations.**
-   Operations marked unsupported (empty `{0}` templates) never fabricate a command; they print a `W:`/`E:` warning or fall back to an equivalent.
+3. **Backend independence.**  
+   Applications interact with a common API rather than implementing individual package-manager integrations.
 
-4. **Special reproductions.**
-   - pacman has no single autoremove command, so it is reproduced as list-orphans-then-remove (`pacman -Qdtq` -> `pacman -R`).
-   - emerge's installed list scans `/var/db/pkg`; slackpkg's scans `/var/log/packages`.
-   - apk has no autoremove concept; it just warns and does nothing.
+4. **No fabricated operations.**  
+   Unsupported operations are reported instead of silently executing unrelated commands.
 
-5. **stdout, stderr and exit codes.**
-   The tool only dispatches and executes the backend command; its output and exit code are forwarded as-is.
+5. **Explicit resource management.**  
+   Contexts and allocated backend lists have corresponding cleanup functions.
 
-6. **Build & Install.**
+6. **Minimal dependencies.**  
+   The library relies on native package-manager executables and standard system interfaces.
 
-   ```sh
-   make                    # recommended
-   # or equivalently:
-   gcc -O2 -static -s -o apt apt-compat.c apt-backends.c
-   # cleaner static link with musl:
-   musl-gcc -O2 -static -s -o apt apt-compat.c apt-backends.c
-   ```
+---
 
-   Install onto a non-apt system:
+## References
 
-   ```sh
-   [ -e /usr/bin/dpkg ] && { echo "Debian-family detected, abort."; exit 1; }
-   sudo install -m 0755 apt /usr/bin/apt
-   sudo ln -sf apt /usr/bin/apt-get
-   sudo ln -sf apt /usr/bin/apt-cache
-   ```
+The original package-manager mapping work draws inspiration from:
 
-7. **References.**
-   Mapping rules reference: `icy/pacapt`, `Itai-Nelken/aptpac`, `rami3l/pacaptr`, `sigoden/upt` (the authoritative per-operation table is `reference/upt/src/vendor.rs`).
+- `icy/pacapt`
+- `Itai-Nelken/aptpac`
+- `rami3l/pacaptr`
+- `sigoden/upt`
+
+The backend mapping table is maintained in `src/backends.h`.

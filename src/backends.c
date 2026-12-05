@@ -1,10 +1,14 @@
-/* 后端映射表。子命令/参数取自 upt(src/vendor.rs) 与 icy/pacapt 的逐操作映射，
- * 结合 apt 语义微调。{0} 表示该后端不直接支持，由逻辑层退回或告警。 */
-#include "apt-backends.h"
+
+/* Backend mapping table. Subcommands/arguments are taken from upt
+ * (src/vendor.rs) and icy/pacapt's per-operation mappings,
+ * with adjustments to match APT semantics.
+ * {0} indicates that the backend does not directly support the operation;
+ * the logic layer falls back or issues a warning. */
+#include "backends.h"
 
 Backend g_backends[] = {
 
-/* ---------------- Red Hat 系 ---------------- */
+/* ---------------- Red Hat family ---------------- */
 {
     .name = "dnf", .pin = PIN_DASH,
     .update          = {"dnf","-q","makecache",0},
@@ -46,14 +50,14 @@ Backend g_backends[] = {
     .noninteractive  = {"-y",0},
 },
 
-/* ---------------- Arch 系 ---------------- */
+/* ---------------- Arch family ---------------- */
 {
     .name = "pacman", .pin = PIN_NONE,
     .update          = {"pacman","-Sy",0},
     .upgrade         = {"pacman","-Su",0},
     .upgrade_pkg     = {"pacman","-S",0},
     .full_upgrade    = {"pacman","-Syu",0},
-    /* autoremove 走特殊实现（popen pacman -Qdtq） */
+    /* autoremove uses a special implementation (popen pacman -Qdtq) */
     .install         = {"pacman","-S",0},
     .reinstall       = {"pacman","-S",0},
     .remove          = {"pacman","-R",0},
@@ -107,8 +111,8 @@ Backend g_backends[] = {
     .search          = {"emerge","--search",0},
     .show            = {"emerge","-pv",0},
     .download        = {"emerge","--fetchonly",0},
-    /* list_all 走特殊实现（无“列出全部可用”） */
-    /* list_installed 走特殊实现（扫描 /var/db/pkg） */
+    /* list_all uses a special implementation (no "list all available" operation) */
+    /* list_installed uses a special implementation (scans /var/db/pkg) */
     .list_upgradable = {"emerge","-up","@world",0},
     .noninteractive  = {"--ask=n",0},
     .simulate        = {"-p",0},
@@ -121,7 +125,7 @@ Backend g_backends[] = {
     .upgrade         = {"apk","upgrade",0},
     .upgrade_pkg     = {"apk","upgrade",0},
     .full_upgrade    = {"apk","upgrade",0},
-    /* autoremove 走特殊实现（apk 无此概念） */
+    /* autoremove uses a special implementation (apk has no such concept) */
     .install         = {"apk","add",0},
     .reinstall       = {"apk","fix",0},
     .remove          = {"apk","del",0},
@@ -222,7 +226,7 @@ Backend g_backends[] = {
     .remove          = {"slackpkg","remove",0},
     .search          = {"slackpkg","search",0},
     .show            = {"slackpkg","info",0},
-    /* list_installed 走特殊实现（扫描 /var/log/packages） */
+    /* list_installed uses a special implementation (scans /var/log/packages) */
 },
 
 /* ---------------- Nix ---------------- */

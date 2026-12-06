@@ -2,6 +2,7 @@
 /apt
 *.o
 *.so
+*.a
 
 # third-party reference clones / local-only files
 /reference/

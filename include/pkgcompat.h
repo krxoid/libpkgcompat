@@ -51,6 +51,7 @@ int pkgcompat_download(Pkgcompat *ctx, const char *const packages[], int count);
 /* Listing operations */
 int pkgcompat_list_all(Pkgcompat *ctx);
 int pkgcompat_list_installed(Pkgcompat *ctx);
+int pkgcompat_is_installed(Pkgcompat *ctx, const char *package);
 int pkgcompat_list_upgradable(Pkgcompat *ctx);
 
 /* Cache operations */

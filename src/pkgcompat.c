@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <dirent.h>
+#include <fcntl.h>
 
 #include "pkgcompat.h"
 #include "backends.h"
@@ -223,9 +224,16 @@ static int run(char *const argv[])
         return 127;
 
     if (pid == 0) {
+        int fd = open("/dev/null", O_WRONLY);
+
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+        }
+
         execvp(argv[0], argv);
-        fprintf(stderr, "pkgcompat: exec %s: %s\n",
-                argv[0], strerror(errno));
+
         _exit(127);
     }
 
@@ -635,6 +643,21 @@ int pkgcompat_list_installed(Pkgcompat *ctx)
     }
 
     return execute_template(ctx, ctx->backend->list_installed, NULL, 0);
+}
+
+int pkgcompat_is_installed(Pkgcompat *ctx, const char *package)
+{
+    if (!ctx || !package || !*package)
+        return 1;
+
+    if (!ctx->backend->is_installed[0])
+        return 1;
+
+    const char *packages[] = { package };
+
+    return execute_template(ctx,
+                            ctx->backend->is_installed,
+                            packages, 1);
 }
 
 int pkgcompat_list_upgradable(Pkgcompat *ctx)

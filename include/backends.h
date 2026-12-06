@@ -32,6 +32,7 @@ typedef struct {
     const char *download[8];
     const char *list_all[8];
     const char *list_installed[8];  /* {0} -> use special implementation */
+    const char *is_installed[8];
     const char *list_upgradable[8];
     const char *clean[8];
     const char *autoclean[8];

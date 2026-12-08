@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 
 #include "pkgcompat.h"
 #include "backends.h"
@@ -213,43 +214,179 @@ int pkgcompat_set_options(Pkgcompat *ctx, PkgcompatOptions options)
 
 /* ---------- Process execution ---------- */
 
-static int run(char *const argv[])
+static int run(char *const argv[],
+               char **stdout_output,
+               char **stderr_output)
 {
+    if (stdout_output)
+        *stdout_output = NULL;
+
+    if (stderr_output)
+        *stderr_output = NULL;
+
     if (!argv || !argv[0])
         return 127;
+
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+
+    if (stdout_output && pipe(out_pipe) < 0)
+        return 127;
+
+    if (stderr_output && pipe(err_pipe) < 0)
+        goto error;
 
     pid_t pid = fork();
 
     if (pid < 0)
-        return 127;
+        goto error;
 
     if (pid == 0) {
-        int fd = open("/dev/null", O_WRONLY);
-
-        if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
+        if (stdout_output) {
+            if (dup2(out_pipe[1], STDOUT_FILENO) < 0)
+                _exit(127);
+        } else {
+            int fd = open("/dev/null", O_WRONLY);
+            if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0)
+                _exit(127);
             close(fd);
         }
 
-        execvp(argv[0], argv);
+        if (stderr_output) {
+            if (dup2(err_pipe[1], STDERR_FILENO) < 0)
+                _exit(127);
+        } else {
+            int fd = open("/dev/null", O_WRONLY);
+            if (fd < 0 || dup2(fd, STDERR_FILENO) < 0)
+                _exit(127);
+            close(fd);
+        }
 
+        if (out_pipe[0] >= 0) close(out_pipe[0]);
+        if (out_pipe[1] >= 0) close(out_pipe[1]);
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (err_pipe[1] >= 0) close(err_pipe[1]);
+
+        execvp(argv[0], argv);
         _exit(127);
     }
 
-    int status;
+    if (out_pipe[1] >= 0) close(out_pipe[1]);
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
 
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno == EINTR)
-            continue;
-        return 127;
+    char *out = NULL;
+    char *err = NULL;
+    size_t out_len = 0;
+    size_t err_len = 0;
+
+    int out_fd = out_pipe[0];
+    int err_fd = err_pipe[0];
+
+    while (out_fd >= 0 || err_fd >= 0) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+
+        if (out_fd >= 0)
+            fds[nfds++] = (struct pollfd) {
+                .fd = out_fd,
+                .events = POLLIN
+            };
+
+        if (err_fd >= 0)
+            fds[nfds++] = (struct pollfd) {
+                .fd = err_fd,
+                .events = POLLIN
+            };
+
+        int ret;
+
+        do {
+            ret = poll(fds, nfds, -1);
+        } while (ret < 0 && errno == EINTR);
+
+        if (ret < 0)
+            goto read_error;
+
+        for (nfds_t i = 0; i < nfds; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
+                continue;
+
+            int fd = fds[i].fd;
+            int is_out = (fd == out_fd);
+            char buffer[4096];
+
+            ssize_t n = read(fd, buffer, sizeof(buffer));
+
+            if (n > 0) {
+                char **target = is_out ? &out : &err;
+                size_t *len = is_out ? &out_len : &err_len;
+
+                char *tmp = realloc(*target, *len + (size_t)n + 1);
+
+                if (!tmp)
+                    goto read_error;
+
+                *target = tmp;
+                memcpy(*target + *len, buffer, (size_t)n);
+                *len += (size_t)n;
+                (*target)[*len] = '\0';
+            } else if (n == 0) {
+                close(fd);
+
+                if (is_out)
+                    out_fd = -1;
+                else
+                    err_fd = -1;
+            } else if (errno != EINTR) {
+                goto read_error;
+            }
+        }
     }
 
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
+    if (stdout_output)
+        *stdout_output = out;
+    else
+        free(out);
 
-    if (WIFSIGNALED(status))
-        return 128 + WTERMSIG(status);
+    if (stderr_output)
+        *stderr_output = err;
+    else
+        free(err);
+
+    {
+        int status;
+
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno == EINTR)
+                continue;
+            return 127;
+        }
+
+        if (WIFEXITED(status))
+            return WEXITSTATUS(status);
+
+        if (WIFSIGNALED(status))
+            return 128 + WTERMSIG(status);
+    }
+
+    return 127;
+
+read_error:
+    if (out_fd >= 0) close(out_fd);
+    if (err_fd >= 0) close(err_fd);
+
+    free(out);
+    free(err);
+
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR);
+
+    return 127;
+
+error:
+    if (out_pipe[0] >= 0) close(out_pipe[0]);
+    if (out_pipe[1] >= 0) close(out_pipe[1]);
+    if (err_pipe[0] >= 0) close(err_pipe[0]);
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
 
     return 127;
 }
@@ -276,8 +413,16 @@ static int append_options(Pkgcompat *ctx, Argv *a)
 static int execute_template(Pkgcompat *ctx,
                             const char *const tmpl[],
                             const char *const packages[],
-                            int count)
+                            int count,
+                            char **stdout_output,
+                            char **stderr_output)
 {
+    if (stdout_output)
+        *stdout_output = NULL;
+
+    if (stderr_output)
+        *stderr_output = NULL;
+
     if (!ctx || !ctx->backend || !tmpl || !tmpl[0])
         return 1;
 
@@ -297,9 +442,9 @@ static int execute_template(Pkgcompat *ctx,
         return 127;
     }
 
-    int rc = run(a.v);
-    av_free(&a);
+    int rc = run(a.v, stdout_output, stderr_output);
 
+    av_free(&a);
     return rc;
 }
 
@@ -393,23 +538,43 @@ static void free_packages(char **packages, int count)
 
 /* ---------- System operations ---------- */
 
-int pkgcompat_update(Pkgcompat *ctx)
+int pkgcompat_update(Pkgcompat *ctx,
+                     char **stdout_output,
+                     char **stderr_output)
 {
-    return ctx ? execute_template(ctx, ctx->backend->update, NULL, 0) : 1;
+    return ctx
+        ? execute_template(ctx, ctx->backend->update, NULL, 0,
+                           stdout_output, stderr_output)
+        : 1;
 }
 
-int pkgcompat_upgrade(Pkgcompat *ctx)
+int pkgcompat_upgrade(Pkgcompat *ctx,
+                      char **stdout_output,
+                      char **stderr_output)
 {
-    return ctx ? execute_template(ctx, ctx->backend->upgrade, NULL, 0) : 1;
+    return ctx
+        ? execute_template(ctx, ctx->backend->upgrade, NULL, 0,
+                           stdout_output, stderr_output)
+        : 1;
 }
 
-int pkgcompat_full_upgrade(Pkgcompat *ctx)
+int pkgcompat_full_upgrade(Pkgcompat *ctx,
+                           char **stdout_output,
+                           char **stderr_output)
 {
-    return ctx ? execute_template(ctx, ctx->backend->full_upgrade, NULL, 0) : 1;
+    return ctx
+        ? execute_template(ctx, ctx->backend->full_upgrade, NULL, 0,
+                           stdout_output, stderr_output)
+        : 1;
 }
 
-int pkgcompat_autoremove(Pkgcompat *ctx)
+int pkgcompat_autoremove(Pkgcompat *ctx,
+                         char **stdout_output,
+                         char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx)
         return 1;
 
@@ -426,14 +591,21 @@ int pkgcompat_autoremove(Pkgcompat *ctx)
         return 1;
     }
 
-    return execute_template(ctx, b->autoremove, NULL, 0);
+    return execute_template(ctx, b->autoremove, NULL, 0,
+                            stdout_output, stderr_output);
 }
 
 /* ---------- Package operations ---------- */
 
 int pkgcompat_install(Pkgcompat *ctx,
-                      const char *const packages[], int count)
+                      const char *const packages[],
+                      int count,
+                      char **stdout_output,
+                      char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || count <= 0)
         return 1;
 
@@ -448,15 +620,23 @@ int pkgcompat_install(Pkgcompat *ctx,
                                   ? ctx->backend->download
                                   : ctx->backend->install,
                               (const char *const *)translated,
-                              count);
+                              count,
+                              stdout_output,
+                              stderr_output);
 
     free_packages(translated, count);
     return rc;
 }
 
 int pkgcompat_reinstall(Pkgcompat *ctx,
-                        const char *const packages[], int count)
+                        const char *const packages[],
+                        int count,
+                        char **stdout_output,
+                        char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || count <= 0)
         return 1;
 
@@ -472,15 +652,22 @@ int pkgcompat_reinstall(Pkgcompat *ctx,
             : ctx->backend->install;
 
     int rc = execute_template(ctx, tmpl,
-                              (const char *const *)translated, count);
+                              (const char *const *)translated, count,
+                              stdout_output, stderr_output);
 
     free_packages(translated, count);
     return rc;
 }
 
 int pkgcompat_upgrade_package(Pkgcompat *ctx,
-                              const char *const packages[], int count)
+                              const char *const packages[],
+                              int count,
+                              char **stdout_output,
+                              char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || count <= 0)
         return 1;
 
@@ -491,15 +678,22 @@ int pkgcompat_upgrade_package(Pkgcompat *ctx,
         return 127;
 
     int rc = execute_template(ctx, ctx->backend->upgrade_pkg,
-                              (const char *const *)translated, count);
+                              (const char *const *)translated, count,
+                              stdout_output, stderr_output);
 
     free_packages(translated, count);
     return rc;
 }
 
 int pkgcompat_remove(Pkgcompat *ctx,
-                     const char *const packages[], int count)
+                     const char *const packages[],
+                     int count,
+                     char **stdout_output,
+                     char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || count <= 0)
         return 1;
 
@@ -510,15 +704,22 @@ int pkgcompat_remove(Pkgcompat *ctx,
         return 127;
 
     int rc = execute_template(ctx, ctx->backend->remove,
-                              (const char *const *)translated, count);
+                              (const char *const *)translated, count,
+                              stdout_output, stderr_output);
 
     free_packages(translated, count);
     return rc;
 }
 
 int pkgcompat_purge(Pkgcompat *ctx,
-                    const char *const packages[], int count)
+                    const char *const packages[],
+                    int count,
+                    char **stdout_output,
+                    char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || count <= 0)
         return 1;
 
@@ -534,7 +735,8 @@ int pkgcompat_purge(Pkgcompat *ctx,
             : ctx->backend->remove;
 
     int rc = execute_template(ctx, tmpl,
-                              (const char *const *)translated, count);
+                              (const char *const *)translated, count,
+                              stdout_output, stderr_output);
 
     free_packages(translated, count);
     return rc;
@@ -543,26 +745,38 @@ int pkgcompat_purge(Pkgcompat *ctx,
 /* ---------- Information operations ---------- */
 
 int pkgcompat_search(Pkgcompat *ctx,
-                     const char *const keywords[], int count)
+                     const char *const keywords[],
+                     int count,
+                     char **stdout_output,
+                     char **stderr_output)
 {
-    if (!ctx || count <= 0)
-        return 1;
-
-    return execute_template(ctx, ctx->backend->search, keywords, count);
+    return ctx && count > 0
+        ? execute_template(ctx, ctx->backend->search, keywords, count,
+                           stdout_output, stderr_output)
+        : 1;
 }
 
 int pkgcompat_show(Pkgcompat *ctx,
-                   const char *const packages[], int count)
+                   const char *const packages[],
+                   int count,
+                   char **stdout_output,
+                   char **stderr_output)
 {
-    if (!ctx || count <= 0)
-        return 1;
-
-    return execute_template(ctx, ctx->backend->show, packages, count);
+    return ctx && count > 0
+        ? execute_template(ctx, ctx->backend->show, packages, count,
+                           stdout_output, stderr_output)
+        : 1;
 }
 
 int pkgcompat_download(Pkgcompat *ctx,
-                       const char *const packages[], int count)
+                       const char *const packages[],
+                       int count,
+                       char **stdout_output,
+                       char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || count <= 0)
         return 1;
 
@@ -573,7 +787,8 @@ int pkgcompat_download(Pkgcompat *ctx,
         return 127;
 
     int rc = execute_template(ctx, ctx->backend->download,
-                              (const char *const *)translated, count);
+                              (const char *const *)translated, count,
+                              stdout_output, stderr_output);
 
     free_packages(translated, count);
     return rc;
@@ -581,72 +796,105 @@ int pkgcompat_download(Pkgcompat *ctx,
 
 /* ---------- Listing operations ---------- */
 
-int pkgcompat_list_all(Pkgcompat *ctx)
+static int list_directory(Pkgcompat *ctx,
+                          const char *directory,
+                          int category,
+                          char **stdout_output)
 {
-    return ctx ? execute_template(ctx, ctx->backend->list_all, NULL, 0) : 1;
-}
+    DIR *d = opendir(directory);
 
-int pkgcompat_list_installed(Pkgcompat *ctx)
-{
-    if (!ctx)
+    if (!d)
         return 1;
 
-    if (!strcmp(ctx->backend->name, "emerge")) {
-        DIR *d = opendir("/var/db/pkg");
+    FILE *stream = NULL;
 
-        if (!d)
-            return 1;
+    if (stdout_output) {
+        stream = open_memstream(stdout_output, &(size_t){0});
 
-        struct dirent *cat;
+        if (!stream) {
+            closedir(d);
+            return 127;
+        }
+    }
 
-        while ((cat = readdir(d))) {
-            if (cat->d_name[0] == '.')
-                continue;
+    struct dirent *entry;
 
+    while ((entry = readdir(d))) {
+        if (entry->d_name[0] == '.')
+            continue;
+
+        if (category) {
             char path[4096];
-            snprintf(path, sizeof path, "/var/db/pkg/%s", cat->d_name);
 
-            DIR *cd = opendir(path);
+            snprintf(path, sizeof(path), "%s/%s",
+                     directory, entry->d_name);
 
-            if (!cd)
+            DIR *subdir = opendir(path);
+
+            if (!subdir)
                 continue;
 
             struct dirent *pkg;
 
-            while ((pkg = readdir(cd))) {
+            while ((pkg = readdir(subdir))) {
                 if (pkg->d_name[0] != '.')
-                    printf("%s/%s\n", cat->d_name, pkg->d_name);
+                    fprintf(stream, "%s/%s\n",
+                            entry->d_name, pkg->d_name);
             }
 
-            closedir(cd);
+            closedir(subdir);
+        } else if (stream) {
+            fprintf(stream, "%s\n", entry->d_name);
         }
-
-        closedir(d);
-        return 0;
     }
 
-    if (!strcmp(ctx->backend->name, "slackpkg")) {
-        DIR *d = opendir("/var/log/packages");
+    closedir(d);
 
-        if (!d)
-            return 1;
+    if (stream && fclose(stream) != 0)
+        return 127;
 
-        struct dirent *entry;
-
-        while ((entry = readdir(d))) {
-            if (entry->d_name[0] != '.')
-                printf("%s\n", entry->d_name);
-        }
-
-        closedir(d);
-        return 0;
-    }
-
-    return execute_template(ctx, ctx->backend->list_installed, NULL, 0);
+    (void)ctx;
+    return 0;
 }
 
-int pkgcompat_is_installed(Pkgcompat *ctx, const char *package)
+int pkgcompat_list_all(Pkgcompat *ctx,
+                       char **stdout_output,
+                       char **stderr_output)
 {
+    return ctx
+        ? execute_template(ctx, ctx->backend->list_all, NULL, 0,
+                           stdout_output, stderr_output)
+        : 1;
+}
+
+int pkgcompat_list_installed(Pkgcompat *ctx,
+                             char **stdout_output,
+                             char **stderr_output)
+{
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
+    if (!ctx)
+        return 1;
+
+    if (!strcmp(ctx->backend->name, "emerge"))
+        return list_directory(ctx, "/var/db/pkg", 1, stdout_output);
+
+    if (!strcmp(ctx->backend->name, "slackpkg"))
+        return list_directory(ctx, "/var/log/packages", 0, stdout_output);
+
+    return execute_template(ctx, ctx->backend->list_installed, NULL, 0,
+                            stdout_output, stderr_output);
+}
+
+int pkgcompat_is_installed(Pkgcompat *ctx,
+                           const char *package,
+                           char **stdout_output,
+                           char **stderr_output)
+{
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || !package || !*package)
         return 1;
 
@@ -655,26 +903,36 @@ int pkgcompat_is_installed(Pkgcompat *ctx, const char *package)
 
     const char *packages[] = { package };
 
-    return execute_template(ctx,
-                            ctx->backend->is_installed,
-                            packages, 1);
+    return execute_template(ctx, ctx->backend->is_installed,
+                            packages, 1,
+                            stdout_output, stderr_output);
 }
 
-int pkgcompat_list_upgradable(Pkgcompat *ctx)
+int pkgcompat_list_upgradable(Pkgcompat *ctx,
+                              char **stdout_output,
+                              char **stderr_output)
 {
     return ctx
-        ? execute_template(ctx, ctx->backend->list_upgradable, NULL, 0)
+        ? execute_template(ctx, ctx->backend->list_upgradable, NULL, 0,
+                           stdout_output, stderr_output)
         : 1;
 }
 
 /* ---------- Cache operations ---------- */
 
-int pkgcompat_clean(Pkgcompat *ctx)
+int pkgcompat_clean(Pkgcompat *ctx,
+                    char **stdout_output,
+                    char **stderr_output)
 {
-    return ctx ? execute_template(ctx, ctx->backend->clean, NULL, 0) : 1;
+    return ctx
+        ? execute_template(ctx, ctx->backend->clean, NULL, 0,
+                           stdout_output, stderr_output)
+        : 1;
 }
 
-int pkgcompat_autoclean(Pkgcompat *ctx)
+int pkgcompat_autoclean(Pkgcompat *ctx,
+                        char **stdout_output,
+                        char **stderr_output)
 {
     if (!ctx)
         return 1;
@@ -684,13 +942,20 @@ int pkgcompat_autoclean(Pkgcompat *ctx)
             ? ctx->backend->autoclean
             : ctx->backend->clean;
 
-    return execute_template(ctx, tmpl, NULL, 0);
+    return execute_template(ctx, tmpl, NULL, 0,
+                            stdout_output, stderr_output);
 }
 
 /* ---------- Generic execution ---------- */
 
-int pkgcompat_execute(Pkgcompat *ctx, const char *const argv[])
+int pkgcompat_execute(Pkgcompat *ctx,
+                      const char *const argv[],
+                      char **stdout_output,
+                      char **stderr_output)
 {
+    if (stdout_output) *stdout_output = NULL;
+    if (stderr_output) *stderr_output = NULL;
+
     if (!ctx || !argv || !argv[0])
         return 1;
 
@@ -704,8 +969,8 @@ int pkgcompat_execute(Pkgcompat *ctx, const char *const argv[])
         }
     }
 
-    int rc = run(a.v);
-    av_free(&a);
+    int rc = run(a.v, stdout_output, stderr_output);
 
+    av_free(&a);
     return rc;
 }
